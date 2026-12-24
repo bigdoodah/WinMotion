@@ -1,0 +1,166 @@
+diff --git a/src/citra_qt/configuration/configure_motion_touch.cpp b/src/citra_qt/configuration/configure_motion_touch.cpp
+index 7bf2562..7594cd8 100644
+--- a/src/citra_qt/configuration/configure_motion_touch.cpp
++++ b/src/citra_qt/configuration/configure_motion_touch.cpp
+@@ -94,6 +94,10 @@ ConfigureMotionTouch::ConfigureMotionTouch(QWidget* parent)
+     for (const auto& [provider, name] : MotionProviders) {
+         ui->motion_provider->addItem(tr(name), QString::fromUtf8(provider));
+     }
++#ifdef HAVE_AZAHAR_WINMOTION
++    ui->motion_provider->addItem(tr("Built-in Windows motion (WinMotion)"),
++                                 QStringLiteral("winmotion"));
++#endif
+     for (const auto& [provider, name] : TouchProviders) {
+         ui->touch_provider->addItem(tr(name), QString::fromUtf8(provider));
+     }
+diff --git a/src/input_common/CMakeLists.txt b/src/input_common/CMakeLists.txt
+index 1001def..0869c81 100644
+--- a/src/input_common/CMakeLists.txt
++++ b/src/input_common/CMakeLists.txt
+@@ -20,6 +20,24 @@ add_library(input_common STATIC EXCLUDE_FROM_ALL
+     udp/udp.h
+ )
+ 
++option(ENABLE_AZAHAR_WINMOTION "Read built-in Windows gyro and accelerometer sensors" OFF)
++set(WINMOTION_SOURCE_DIR "" CACHE PATH "Path to an external WinMotion source checkout")
++if(ENABLE_AZAHAR_WINMOTION)
++    if(NOT WIN32 OR NOT MSVC)
++        message(FATAL_ERROR "WinMotion requires a Windows SDK and MSVC or clang-cl.")
++    endif()
++    if(NOT TARGET WinMotion::WinMotion)
++        if(WINMOTION_SOURCE_DIR)
++            add_subdirectory("${WINMOTION_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/winmotion")
++        else()
++            find_package(WinMotion CONFIG REQUIRED)
++        endif()
++    endif()
++    target_sources(input_common PRIVATE winmotion_motion.cpp winmotion_motion.h winmotion_sample.h)
++    target_link_libraries(input_common PRIVATE WinMotion::WinMotion)
++    target_compile_definitions(input_common PUBLIC HAVE_AZAHAR_WINMOTION=1)
++endif()
++
+ if(ENABLE_SDL2)
+     target_sources(input_common PRIVATE
+         sdl/sdl_impl.cpp
+diff --git a/src/input_common/main.cpp b/src/input_common/main.cpp
+index 5ac1b68..db2f547 100644
+--- a/src/input_common/main.cpp
++++ b/src/input_common/main.cpp
+@@ -18,6 +18,9 @@
+ #include "input_common/sdl/sdl_impl.h"
+ #include "input_common/touch_from_button.h"
+ #include "input_common/udp/udp.h"
++#ifdef HAVE_AZAHAR_WINMOTION
++#include "input_common/winmotion_motion.h"
++#endif
+ 
+ namespace InputCommon {
+ 
+@@ -45,6 +48,9 @@ void Init() {
+                                                 std::make_shared<AnalogFromButton>());
+     motion_emu = std::make_shared<MotionEmu>();
+     Input::RegisterFactory<Input::MotionDevice>("motion_emu", motion_emu);
++#ifdef HAVE_AZAHAR_WINMOTION
++    Input::RegisterFactory<Input::MotionDevice>("winmotion", CreateWinMotionFactory());
++#endif
+     Input::RegisterFactory<Input::TouchDevice>("touch_from_button",
+                                                std::make_shared<TouchFromButtonFactory>());
+ 
+@@ -64,6 +70,9 @@ void Shutdown() {
+     keyboard.reset();
+     Input::UnregisterFactory<Input::AnalogDevice>("analog_from_button");
+     Input::UnregisterFactory<Input::MotionDevice>("motion_emu");
++#ifdef HAVE_AZAHAR_WINMOTION
++    Input::UnregisterFactory<Input::MotionDevice>("winmotion");
++#endif
+     motion_emu.reset();
+     Input::UnregisterFactory<Input::TouchDevice>("emu_window");
+     Input::UnregisterFactory<Input::TouchDevice>("touch_from_button");
+diff --git a/src/input_common/winmotion_motion.cpp b/src/input_common/winmotion_motion.cpp
+new file mode 100644
+index 0000000..f222e2c
+--- /dev/null
++++ b/src/input_common/winmotion_motion.cpp
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#include "input_common/winmotion_motion.h"
++#include "input_common/winmotion_sample.h"
++
++namespace InputCommon {
++namespace {
++
++class WinMotionDevice final : public Input::MotionDevice {
++public:
++    WinMotionDevice() {
++        reader.start();
++    }
++
++    std::tuple<Common::Vec3f, Common::Vec3f> GetStatus() const override {
++        return WinMotionSample::Convert(reader.snapshot());
++    }
++
++private:
++    winmotion::Reader reader;
++};
++
++class WinMotionFactory final : public Input::Factory<Input::MotionDevice> {
++public:
++    std::unique_ptr<Input::MotionDevice> Create(const Common::ParamPackage&) override {
++        return std::make_unique<WinMotionDevice>();
++    }
++};
++
++} // namespace
++
++std::shared_ptr<Input::Factory<Input::MotionDevice>> CreateWinMotionFactory() {
++    return std::make_shared<WinMotionFactory>();
++}
++
++} // namespace InputCommon
+diff --git a/src/input_common/winmotion_motion.h b/src/input_common/winmotion_motion.h
+new file mode 100644
+index 0000000..2cf4bf4
+--- /dev/null
++++ b/src/input_common/winmotion_motion.h
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <memory>
++#include "core/frontend/input.h"
++
++namespace InputCommon {
++std::shared_ptr<Input::Factory<Input::MotionDevice>> CreateWinMotionFactory();
++}
+diff --git a/src/input_common/winmotion_sample.h b/src/input_common/winmotion_sample.h
+new file mode 100644
+index 0000000..1794c3e
+--- /dev/null
++++ b/src/input_common/winmotion_sample.h
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <tuple>
++#include <winmotion/winmotion.hpp>
++#include "common/vector_math.h"
++
++namespace InputCommon::WinMotionSample {
++
++inline Common::Vec3f To3DS(const winmotion::Vec3& sample) {
++    // Windows landscape: X right, Z out of screen. Rotate to the 3DS input
++    // frame so a stationary, face-up sensor (-Z) agrees with the mouse
++    // provider's neutral gravity (-Y). Preserve the handedness and units.
++    return {static_cast<float>(sample[0]), static_cast<float>(sample[2]),
++            static_cast<float>(-sample[1])};
++}
++
++inline std::tuple<Common::Vec3f, Common::Vec3f> Convert(const winmotion::Snapshot& frame) {
++    if (frame.status != winmotion::Status::ready || !frame.has_pair()) {
++        return {Common::Vec3f{0.0f, -1.0f, 0.0f}, Common::Vec3f{}};
++    }
++    return {To3DS(frame.gravity_units),
++            frame.gyro_fresh ? To3DS(frame.degrees_per_second) : Common::Vec3f{}};
++}
++
++} // namespace InputCommon::WinMotionSample

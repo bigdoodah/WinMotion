@@ -1,0 +1,905 @@
+diff --git a/src/hid_core/resources/six_axis/six_axis.cpp b/src/hid_core/resources/six_axis/six_axis.cpp
+index 53a56d266177a1776dd6532df01e76256943dd9c..35e12e3899feb858e8f6dae9885dd5446edae6d9 100644
+--- a/src/hid_core/resources/six_axis/six_axis.cpp
++++ b/src/hid_core/resources/six_axis/six_axis.cpp
+@@ -4,6 +4,10 @@
+ // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++#include <algorithm>
++#include <cstdlib>
++#include <string_view>
++
+ #include "common/common_types.h"
+ #include "core/core_timing.h"
+ #include "hid_core/frontend/emulated_controller.h"
+@@ -16,8 +20,59 @@
+ 
+ namespace Service::HID {
+ 
++namespace {
++Core::HID::SixAxisSensorHandle GetSamplingHandle(Core::HID::SixAxisSensorHandle handle) {
++    // Palma exposes a Fullkey sensor handle. A raw Pokeball style has no sampling ring.
++    if (handle.npad_type == Core::HID::NpadStyleIndex::Pokeball) {
++        handle.npad_type = Core::HID::NpadStyleIndex::None;
++    }
++    return handle;
++}
++} // namespace
++
++struct SixAxis::MotionTrace {
++    struct Window {
++        u64 aruid{};
++        Core::HID::NpadStyleIndex style{Core::HID::NpadStyleIndex::None};
++        std::string_view gate;
++        u32 count{};
++        float controller_peak{};
++        float guest_peak{};
++        bool reported_motion{};
++    };
++    std::array<std::array<std::array<Window, 2>, NPAD_COUNT>, AruidIndexMax> windows{};
++
++    void Observe(std::size_t applet, std::size_t pad, std::size_t slot, u64 aruid,
++                 Core::HID::NpadStyleIndex style, std::string_view gate, float controller_speed,
++                 float guest_speed, s64 sequence) {
++        auto& window = windows[applet][pad][slot];
++        const bool changed = window.aruid != aruid || window.style != style || window.gate != gate;
++        if (changed) {
++            window = {.aruid = aruid, .style = style, .gate = gate};
++        }
++        ++window.count;
++        window.controller_peak = std::max(window.controller_peak, controller_speed);
++        window.guest_peak = std::max(window.guest_peak, guest_speed);
++        const bool first_movement = !window.reported_motion && guest_speed > 0.007f;
++        if (changed || first_movement || (sequence != 0 && window.count >= 2000)) {
++            LOG_INFO(Service_HID, "Six-axis delivery: applet {} npad {} style {} slot {} {}, "
++                     "sample {}, {} updates, peak turns/s controller {:.4f} guest {:.4f}",
++                     aruid, IndexToNpadIdType(pad), style, slot, gate, sequence, window.count,
++                     window.controller_peak, window.guest_peak);
++            window.count = 0;
++            window.controller_peak = 0;
++            window.guest_peak = 0;
++            window.reported_motion |= first_movement;
++        }
++    }
++};
++
+ SixAxis::SixAxis(Core::HID::HIDCore& hid_core_, std::shared_ptr<NPad> npad_)
+     : ControllerBase{hid_core_}, npad{npad_} {
++    const char* trace = std::getenv("EDEN_ALLYX_MOTION_TRACE");
++    if (trace && std::string_view{trace} == "1") {
++        motion_trace = std::make_unique<MotionTrace>();
++    }
+     for (std::size_t i = 0; i < controller_data.size(); ++i) {
+         auto& controller = controller_data[i];
+         controller.device = hid_core.GetEmulatedControllerByIndex(i);
+@@ -48,14 +103,17 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
+             auto& controller = controller_data[i];
+             const auto& controller_type = controller.device->GetNpadStyleIndex();
+ 
+-            if (!data->flag.enable_six_axis_sensor) {
+-                continue;
+-            }
+-
+             if (controller_type == Core::HID::NpadStyleIndex::None ||
+                 !controller.device->IsConnected()) {
+                 continue;
+             }
++            if (!data->flag.enable_six_axis_sensor) {
++                if (motion_trace) {
++                    motion_trace->Observe(aruid_index, i, 0, data->aruid, controller_type,
++                                          "applet disabled", 0, 0, 0);
++                }
++                continue;
++            }
+ 
+             const auto& motion_state = controller.device->GetMotions();
+             auto& sixaxis_fullkey_state = controller.sixaxis_fullkey_state;
+@@ -80,16 +138,17 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
+             sixaxis_left_lifo_state = {};
+             sixaxis_right_lifo_state = {};
+ 
+-            if (controller.sixaxis_sensor_enabled && Settings::values.motion_enabled.GetValue()) {
+-                controller.sixaxis_at_rest = true;
+-                for (std::size_t e = 0; e < motion_state.size(); ++e) {
+-                    controller.sixaxis_at_rest =
+-                        controller.sixaxis_at_rest && motion_state[e].is_at_rest;
+-                }
+-            }
+-
++            std::array<const Core::HID::SixAxisSensorState*, 2> trace_states{};
++            std::array<bool, 2> trace_enabled{};
++            const bool motion_enabled = Settings::values.motion_enabled.GetValue();
+             const auto set_motion_state = [&](Core::HID::SixAxisSensorState& state,
+-                                              const Core::HID::ControllerMotion& hid_state) {
++                                              SixaxisParameters& sensor, std::size_t slot) {
++                const auto& hid_state = motion_state[slot];
++                if (motion_trace) {
++                    trace_states[slot] = &state;
++                    trace_enabled[slot] = sensor.enabled;
++                }
++                sensor.at_rest = !sensor.enabled || !motion_enabled || hid_state.is_at_rest;
+                 using namespace std::literals::chrono_literals;
+                 static constexpr Core::HID::SixAxisSensorState default_motion_state = {
+                     .delta_time = std::chrono::nanoseconds(5ms).count(),
+@@ -102,11 +161,7 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
+                         },
+                     .attribute = {1},
+                 };
+-                if (!controller.sixaxis_sensor_enabled) {
+-                    state = default_motion_state;
+-                    return;
+-                }
+-                if (!Settings::values.motion_enabled.GetValue()) {
++                if (!sensor.enabled || !motion_enabled) {
+                     state = default_motion_state;
+                     return;
+                 }
+@@ -123,24 +178,24 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
+                 ASSERT(false);
+                 break;
+             case Core::HID::NpadStyleIndex::Fullkey:
+-                set_motion_state(sixaxis_fullkey_state, motion_state[0]);
++                set_motion_state(sixaxis_fullkey_state, controller.sixaxis_fullkey, 0);
+                 break;
+             case Core::HID::NpadStyleIndex::Handheld:
+-                set_motion_state(sixaxis_handheld_state, motion_state[0]);
++                set_motion_state(sixaxis_handheld_state, controller.sixaxis_handheld, 0);
+                 break;
+             case Core::HID::NpadStyleIndex::JoyconDual:
+-                set_motion_state(sixaxis_dual_left_state, motion_state[0]);
+-                set_motion_state(sixaxis_dual_right_state, motion_state[1]);
++                set_motion_state(sixaxis_dual_left_state, controller.sixaxis_dual_left, 0);
++                set_motion_state(sixaxis_dual_right_state, controller.sixaxis_dual_right, 1);
+                 break;
+             case Core::HID::NpadStyleIndex::JoyconLeft:
+-                set_motion_state(sixaxis_left_lifo_state, motion_state[0]);
++                set_motion_state(sixaxis_left_lifo_state, controller.sixaxis_left, 0);
+                 break;
+             case Core::HID::NpadStyleIndex::JoyconRight:
+-                set_motion_state(sixaxis_right_lifo_state, motion_state[1]);
++                set_motion_state(sixaxis_right_lifo_state, controller.sixaxis_right, 1);
+                 break;
+             case Core::HID::NpadStyleIndex::Pokeball:
+                 using namespace std::literals::chrono_literals;
+-                set_motion_state(sixaxis_fullkey_state, motion_state[0]);
++                set_motion_state(sixaxis_fullkey_state, controller.sixaxis_fullkey, 0);
+                 sixaxis_fullkey_state.delta_time = std::chrono::nanoseconds(15ms).count();
+                 break;
+             default:
+@@ -172,6 +227,29 @@ void SixAxis::OnUpdate(const Core::Timing::CoreTiming& core_timing) {
+             sixaxis_dual_right_lifo.lifo.WriteNextEntry(sixaxis_dual_right_state);
+             sixaxis_left_lifo.lifo.WriteNextEntry(sixaxis_left_lifo_state);
+             sixaxis_right_lifo.lifo.WriteNextEntry(sixaxis_right_lifo_state);
++            if (motion_trace) {
++                for (std::size_t slot = 0; slot < trace_states.size(); ++slot) {
++                    const auto* state = trace_states[slot];
++                    if (!state) {
++                        continue;
++                    }
++                    const bool handheld = IndexToNpadIdType(i) == Core::HID::NpadIdType::Handheld;
++                    const bool written = state != (handheld ? &sixaxis_fullkey_state
++                                                           : &sixaxis_handheld_state);
++                    const char* gate = "enabled";
++                    if (!written) {
++                        gate = "style buffer skipped";
++                    } else if (!trace_enabled[slot]) {
++                        gate = "handle stopped";
++                    } else if (!motion_enabled) {
++                        gate = "motion disabled";
++                    }
++                    motion_trace->Observe(aruid_index, i, slot, data->aruid, controller_type, gate,
++                                          motion_state[slot].gyro.Length(),
++                                          written ? state->gyro.Length() : 0,
++                                          written ? state->sampling_number : 0);
++                }
++            }
+         }
+     }
+ }
+@@ -214,8 +292,8 @@ Result SixAxis::IsSixAxisSensorAtRest(const Core::HID::SixAxisSensorHandle& sixa
+         return is_valid;
+     }
+ 
+-    const auto& controller = GetControllerFromHandle(sixaxis_handle);
+-    is_at_rest = controller.sixaxis_at_rest;
++    std::scoped_lock lock{*shared_mutex};
++    is_at_rest = GetSixaxisState(GetSamplingHandle(sixaxis_handle)).at_rest;
+     return ResultSuccess;
+ }
+ 
+@@ -283,8 +361,19 @@ Result SixAxis::SetSixAxisEnabled(const Core::HID::SixAxisSensorHandle& sixaxis_
+         return is_valid;
+     }
+ 
+-    auto& controller = GetControllerFromHandle(sixaxis_handle);
+-    controller.sixaxis_sensor_enabled = sixaxis_status;
++    std::scoped_lock lock{*shared_mutex};
++    auto& sensor = GetSixaxisState(GetSamplingHandle(sixaxis_handle));
++    const bool changed = sensor.enabled != sixaxis_status;
++    sensor.enabled = sixaxis_status;
++    if (!sixaxis_status) {
++        sensor.at_rest = true;
++    }
++    if (motion_trace && (changed || !sensor.traced_request)) {
++        sensor.traced_request = true;
++        LOG_INFO(Service_HID, "Six-axis handle {}: npad {} style {} device {}",
++                 sixaxis_status ? "started" : "stopped", sixaxis_handle.npad_id,
++                 sixaxis_handle.npad_type, sixaxis_handle.device_index);
++    }
+     return ResultSuccess;
+ }
+ 
+@@ -363,7 +452,10 @@ SixAxis::SixaxisParameters& SixAxis::GetSixaxisState(
+         if (sixaxis_handle.device_index == Core::HID::DeviceIndex::Left) {
+             return controller.sixaxis_dual_left;
+         }
+-        return controller.sixaxis_dual_right;
++        if (sixaxis_handle.device_index == Core::HID::DeviceIndex::Right) {
++            return controller.sixaxis_dual_right;
++        }
++        return controller.sixaxis_unknown;
+     case Core::HID::NpadStyleIndex::JoyconLeft:
+         return controller.sixaxis_left;
+     case Core::HID::NpadStyleIndex::JoyconRight:
+@@ -386,7 +478,10 @@ const SixAxis::SixaxisParameters& SixAxis::GetSixaxisState(
+         if (sixaxis_handle.device_index == Core::HID::DeviceIndex::Left) {
+             return controller.sixaxis_dual_left;
+         }
+-        return controller.sixaxis_dual_right;
++        if (sixaxis_handle.device_index == Core::HID::DeviceIndex::Right) {
++            return controller.sixaxis_dual_right;
++        }
++        return controller.sixaxis_unknown;
+     case Core::HID::NpadStyleIndex::JoyconLeft:
+         return controller.sixaxis_left;
+     case Core::HID::NpadStyleIndex::JoyconRight:
+diff --git a/src/hid_core/resources/six_axis/six_axis.h b/src/hid_core/resources/six_axis/six_axis.h
+index 7c0b0c255a9276bcfd35ec2fb75b17a1b49dcaf2..1698aa4dd965c171f0390cf2b56f1f3aefd5cf21 100644
+--- a/src/hid_core/resources/six_axis/six_axis.h
++++ b/src/hid_core/resources/six_axis/six_axis.h
+@@ -61,7 +61,12 @@ public:
+ private:
+     static constexpr std::size_t NPAD_COUNT = 10;
+ 
++    struct MotionTrace;
++
+     struct SixaxisParameters {
++        bool enabled{true};
++        bool at_rest{true};
++        bool traced_request{};
+         bool is_fusion_enabled{true};
+         bool unaltered_passthrough{false};
+         Core::HID::SixAxisSensorFusionParameters fusion{};
+@@ -75,8 +80,6 @@ private:
+         Core::HID::EmulatedController* device = nullptr;
+ 
+         // Motion parameters
+-        bool sixaxis_at_rest{true};
+-        bool sixaxis_sensor_enabled{true};
+         SixaxisParameters sixaxis_fullkey{};
+         SixaxisParameters sixaxis_handheld{};
+         SixaxisParameters sixaxis_dual_left{};
+@@ -107,6 +110,7 @@ private:
+     const NpadControllerData& GetControllerFromNpadIdType(Core::HID::NpadIdType npad_id) const;
+ 
+     std::shared_ptr<NPad> npad;
++    std::unique_ptr<MotionTrace> motion_trace;
+     std::array<NpadControllerData, NPAD_COUNT> controller_data{};
+ };
+ } // namespace Service::HID
+diff --git a/src/input_common/CMakeLists.txt b/src/input_common/CMakeLists.txt
+index 840602f4cefddb9d4207134b199e1d479ab399ea..9dd4e3ff9157586c19bfd984feb0039b1f389ad2 100644
+--- a/src/input_common/CMakeLists.txt
++++ b/src/input_common/CMakeLists.txt
+@@ -37,6 +37,24 @@ add_library(input_common STATIC
+     main.h
+ )
+ 
++option(ENABLE_WINDOWS_MOTION "Use WinMotion for built-in Windows motion" OFF)
++if (ENABLE_WINDOWS_MOTION)
++    if (NOT WIN32 OR NOT MSVC)
++        message(FATAL_ERROR "This WinMotion example requires the Windows SDK and MSVC or clang-cl.")
++    endif()
++    set(WINMOTION_SOURCE_DIR "" CACHE PATH "Path to a pinned WinMotion source checkout")
++    if (NOT TARGET WinMotion::WinMotion)
++        if (WINMOTION_SOURCE_DIR)
++            add_subdirectory("${WINMOTION_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/winmotion")
++        else()
++            find_package(WinMotion 0.1 CONFIG REQUIRED)
++        endif()
++    endif()
++    target_sources(input_common PRIVATE drivers/windows_motion.cpp drivers/windows_motion.h)
++    target_compile_definitions(input_common PUBLIC HAVE_WINDOWS_MOTION)
++    target_link_libraries(input_common PRIVATE WinMotion::WinMotion)
++endif()
++
+ if (MSVC)
+     target_compile_options(input_common PRIVATE
+         /we4242 # 'identifier': conversion from 'type1' to 'type2', possible loss of data
+diff --git a/src/input_common/drivers/windows_motion.cpp b/src/input_common/drivers/windows_motion.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ec42141619f1b0b1b93bd6715073651e45702e2
+--- /dev/null
++++ b/src/input_common/drivers/windows_motion.cpp
+@@ -0,0 +1,132 @@
++// SPDX-FileCopyrightText: 2026 Fritchii contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include <algorithm>
++#include <exception>
++#include <winmotion/winmotion.hpp>
++
++#include "common/logging.h"
++#include "common/settings_input.h"
++#include "common/thread.h"
++#include "input_common/drivers/windows_motion.h"
++
++namespace InputCommon {
++
++WindowsMotion::WindowsMotion(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
++    PreSetController(identifier);
++    PreSetMotion(identifier, 0);
++    worker = std::jthread{[this](std::stop_token stop_token) { Run(stop_token); }};
++}
++
++WindowsMotion::~WindowsMotion() {
++    worker.request_stop();
++    wait_condition.notify_all();
++    if (worker.joinable()) {
++        worker.join();
++    }
++}
++
++bool WindowsMotion::IsAvailable() const {
++    return available.load(std::memory_order_relaxed);
++}
++
++std::vector<Common::ParamPackage> WindowsMotion::GetInputDevices() const {
++    if (!IsAvailable()) {
++        return {};
++    }
++    Common::ParamPackage params;
++    params.Set("engine", GetEngineName());
++    params.Set("display", "Built-in Windows motion (WinMotion)");
++    params.Set("guid", identifier.guid.RawString());
++    params.Set("port", 0);
++    params.Set("pad", 0);
++    params.Set("motion_only", true);
++    return {params};
++}
++
++MotionMapping WindowsMotion::GetMotionMappingForDevice(const Common::ParamPackage& params) {
++    if (params.Get("engine", "") != GetEngineName()) {
++        return {};
++    }
++    Common::ParamPackage motion;
++    motion.Set("engine", GetEngineName());
++    motion.Set("guid", identifier.guid.RawString());
++    motion.Set("port", 0);
++    motion.Set("pad", 0);
++    motion.Set("motion", 0);
++    return {{Settings::NativeMotion::MotionLeft, motion},
++            {Settings::NativeMotion::MotionRight, motion}};
++}
++
++Common::Input::ButtonNames WindowsMotion::GetUIName(const Common::ParamPackage& params) const {
++    return params.Has("motion") ? Common::Input::ButtonNames::Engine
++                                : Common::Input::ButtonNames::Invalid;
++}
++
++bool WindowsMotion::WaitUntil(std::stop_token stop_token,
++                              std::chrono::steady_clock::time_point deadline) {
++    std::unique_lock lock{wait_mutex};
++    wait_condition.wait_until(lock, stop_token, deadline, [] { return false; });
++    return !stop_token.stop_requested();
++}
++
++void WindowsMotion::ClearMotion() {
++    available.store(false, std::memory_order_relaxed);
++    SetMotion(identifier, 0, BasicMotion{.delta_timestamp = 0});
++}
++
++void WindowsMotion::Run(std::stop_token stop_token) {
++    using namespace std::chrono_literals;
++    using Clock = winmotion::Clock;
++    Common::SetCurrentThreadName("NativeMotion");
++    try {
++        winmotion::Reader reader;
++        reader.start();
++        auto status = winmotion::Status::stopped;
++        auto last = Clock::time_point{};
++        std::uint64_t session = 0;
++        while (!stop_token.stop_requested()) {
++            const auto frame = reader.snapshot();
++            if (frame.status != status && frame.status != winmotion::Status::discovering) {
++                if (frame.status == winmotion::Status::error) {
++                    LOG_WARNING(Input, "WinMotion sensor error (HRESULT 0x{:08X})",
++                                frame.hresult);
++                } else {
++                    LOG_INFO(Input, "WinMotion: {}", winmotion::status_name(frame.status));
++                }
++                status = frame.status;
++            }
++            auto interval = 100ms;
++            if (frame.status == winmotion::Status::ready && frame.has_pair()) {
++                const auto now = Clock::now();
++                interval = std::chrono::milliseconds{std::clamp(
++                    std::max(frame.gyro.configured_interval_ms, frame.accel.configured_interval_ms),
++                    10u, 100u)};
++                const auto sample = winmotion::lichii_axes(frame);
++                const auto delta = winmotion::publication_delta_us(
++                    frame.session == session ? now - last : interval, interval);
++                last = now;
++                session = frame.session;
++                SetMotion(identifier, 0,
++                          BasicMotion{.gyro_x = sample.turns_per_second[0],
++                                      .gyro_y = sample.turns_per_second[1],
++                                      .gyro_z = sample.turns_per_second[2],
++                                      .accel_x = sample.acceleration[0],
++                                      .accel_y = sample.acceleration[1],
++                                      .accel_z = sample.acceleration[2],
++                                      .delta_timestamp = delta});
++                available.store(true, std::memory_order_relaxed);
++                if (!WaitUntil(stop_token, now + interval)) break;
++            } else {
++                if (IsAvailable()) ClearMotion();
++                session = 0;
++                if (!WaitUntil(stop_token, Clock::now() + interval)) break;
++            }
++        }
++    } catch (const std::exception& e) {
++        LOG_ERROR(Input, "WinMotion driver failed: {}", e.what());
++    }
++    ClearMotion();
++}
++
++} // namespace InputCommon
+diff --git a/src/input_common/drivers/windows_motion.h b/src/input_common/drivers/windows_motion.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0decde4799cbcbd0ccab66abcb0903e39ccdf2d0
+--- /dev/null
++++ b/src/input_common/drivers/windows_motion.h
+@@ -0,0 +1,38 @@
++// SPDX-FileCopyrightText: 2026 Fritchii contributors
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++
++#include "input_common/input_engine.h"
++
++namespace InputCommon {
++
++class WindowsMotion final : public InputEngine {
++public:
++    explicit WindowsMotion(std::string input_engine_);
++    ~WindowsMotion() override;
++
++    [[nodiscard]] bool IsAvailable() const;
++    std::vector<Common::ParamPackage> GetInputDevices() const override;
++    MotionMapping GetMotionMappingForDevice(const Common::ParamPackage& params) override;
++    Common::Input::ButtonNames GetUIName(const Common::ParamPackage& params) const override;
++
++private:
++    void Run(std::stop_token stop_token);
++    bool WaitUntil(std::stop_token stop_token, std::chrono::steady_clock::time_point deadline);
++    void ClearMotion();
++
++    static constexpr PadIdentifier identifier{};
++    std::atomic<bool> available{false};
++    std::mutex wait_mutex;
++    std::condition_variable_any wait_condition;
++    std::jthread worker;
++};
++
++} // namespace InputCommon
+diff --git a/src/input_common/main.cpp b/src/input_common/main.cpp
+index 6c8443ff623e00bdaa4357871b808e1c052bf29e..9a33c504b1747ffa2428ae5c3e48db51be4220a3 100644
+--- a/src/input_common/main.cpp
++++ b/src/input_common/main.cpp
+@@ -34,6 +34,10 @@
+ #include "input_common/drivers/android.h"
+ #endif
+ 
++#ifdef HAVE_WINDOWS_MOTION
++#include "input_common/drivers/windows_motion.h"
++#endif
++
+ namespace InputCommon {
+ 
+ /// Dummy engine to get periodic updates
+@@ -83,6 +87,9 @@ struct InputSubsystem::Impl {
+         RegisterEngine("gcpad", gcadapter);
+ #endif
+         RegisterEngine("cemuhookudp", udp_client);
++#ifdef HAVE_WINDOWS_MOTION
++        RegisterEngine("windows_motion", windows_motion);
++#endif
+         RegisterEngine("tas", tas_input);
+         RegisterEngine("camera", camera);
+ #ifdef __ANDROID__
+@@ -117,6 +124,9 @@ struct InputSubsystem::Impl {
+         UnregisterEngine(gcadapter);
+ #endif
+         UnregisterEngine(udp_client);
++#ifdef HAVE_WINDOWS_MOTION
++        UnregisterEngine(windows_motion);
++#endif
+         UnregisterEngine(tas_input);
+         UnregisterEngine(camera);
+ #ifdef __ANDROID__
+@@ -154,6 +164,10 @@ struct InputSubsystem::Impl {
+ #endif
+         auto udp_devices = udp_client->GetInputDevices();
+         devices.insert(devices.end(), udp_devices.begin(), udp_devices.end());
++#ifdef HAVE_WINDOWS_MOTION
++        auto windows_motion_devices = windows_motion->GetInputDevices();
++        devices.insert(devices.end(), windows_motion_devices.begin(), windows_motion_devices.end());
++#endif
+ #ifdef HAVE_SDL3
+         auto joycon_devices = joycon->GetInputDevices();
+         devices.insert(devices.end(), joycon_devices.begin(), joycon_devices.end());
+@@ -189,6 +203,11 @@ struct InputSubsystem::Impl {
+         if (engine == udp_client->GetEngineName()) {
+             return udp_client;
+         }
++#ifdef HAVE_WINDOWS_MOTION
++        if (engine == windows_motion->GetEngineName()) {
++            return windows_motion;
++        }
++#endif
+ #ifdef HAVE_SDL3
+         if (engine == sdl->GetEngineName()) {
+             return sdl;
+@@ -301,6 +320,9 @@ struct InputSubsystem::Impl {
+         gcadapter->BeginConfiguration();
+ #endif
+         udp_client->BeginConfiguration();
++#ifdef HAVE_WINDOWS_MOTION
++        windows_motion->BeginConfiguration();
++#endif
+ #ifdef HAVE_SDL3
+         sdl->BeginConfiguration();
+         joycon->BeginConfiguration();
+@@ -317,6 +339,9 @@ struct InputSubsystem::Impl {
+         gcadapter->EndConfiguration();
+ #endif
+         udp_client->EndConfiguration();
++#ifdef HAVE_WINDOWS_MOTION
++        windows_motion->EndConfiguration();
++#endif
+ #ifdef HAVE_SDL3
+         sdl->EndConfiguration();
+         joycon->EndConfiguration();
+@@ -346,6 +371,10 @@ struct InputSubsystem::Impl {
+     std::shared_ptr<VirtualAmiibo> virtual_amiibo;
+     std::shared_ptr<VirtualGamepad> virtual_gamepad;
+ 
++#ifdef HAVE_WINDOWS_MOTION
++    std::shared_ptr<WindowsMotion> windows_motion;
++#endif
++
+ #ifdef ENABLE_LIBUSB
+     std::shared_ptr<GCAdapter> gcadapter;
+ #endif
+@@ -454,6 +483,14 @@ MotionMapping InputSubsystem::GetMotionMappingForDevice(const Common::ParamPacka
+     return impl->GetMotionMappingForDevice(device);
+ }
+ 
++bool InputSubsystem::IsNativeMotionAvailable() const {
++#ifdef HAVE_WINDOWS_MOTION
++    return impl->windows_motion && impl->windows_motion->IsAvailable();
++#else
++    return false;
++#endif
++}
++
+ Common::Input::ButtonNames InputSubsystem::GetButtonName(const Common::ParamPackage& params) const {
+     return impl->GetButtonName(params);
+ }
+diff --git a/src/input_common/main.h b/src/input_common/main.h
+index 3b33ef30eb4f83fb7bd19bfeb9e48a13f5a2de54..06de50de61b17f36ab4ab0a727451e8fe6c1cc09 100644
+--- a/src/input_common/main.h
++++ b/src/input_common/main.h
+@@ -142,6 +142,9 @@ public:
+     /// Retrieves the motion mappings for the given device.
+     [[nodiscard]] MotionMapping GetMotionMappingForDevice(const Common::ParamPackage& device) const;
+ 
++    /// Returns true when the built-in Windows gyro and accelerometer are producing data.
++    [[nodiscard]] bool IsNativeMotionAvailable() const;
++
+     /// Returns an enum containing the name to be displayed from the input engine.
+     [[nodiscard]] Common::Input::ButtonNames GetButtonName(
+         const Common::ParamPackage& params) const;
+diff --git a/src/yuzu/configuration/configure_input_player.cpp b/src/yuzu/configuration/configure_input_player.cpp
+index 2750cd4a1374f88cbc95675d21047ba3252c63c0..569a1dee7375b4fbf3bbdf58505669ce97685a1f 100644
+--- a/src/yuzu/configuration/configure_input_player.cpp
++++ b/src/yuzu/configuration/configure_input_player.cpp
+@@ -183,6 +183,10 @@ QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
+         return QObject::tr("[not set]");
+     }
+ 
++    if (param.Get("engine", "") == "windows_motion" && param.Has("motion")) {
++        return tr("Built-in Windows motion");
++    }
++
+     const QString toggle = QString::fromStdString(param.Get("toggle", false) ? "~" : "");
+     const QString inverted = QString::fromStdString(param.Get("inverted", false) ? "!" : "");
+     const QString invert = QString::fromStdString(param.Get("invert", "+") == "-" ? "-" : "");
+@@ -473,6 +477,24 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
+                         emulated_controller->SetMotionParam(motion_id, {});
+                         motion_map[motion_id]->setText(tr("[not set]"));
+                     });
++#ifdef HAVE_WINDOWS_MOTION
++                    auto* native_motion_action = context_menu.addAction(
++                        tr("Use built-in Windows motion"), [&] {
++                            const Common::ParamPackage device{{"engine", "windows_motion"}};
++                            const auto mappings = input_subsystem->GetMotionMappingForDevice(device);
++                            const auto mapping = mappings.find(
++                                static_cast<Settings::NativeMotion::Values>(motion_id));
++                            if (mapping != mappings.end()) {
++                                emulated_controller->SetMotionParam(motion_id, mapping->second);
++                                UpdateUI();
++                                UpdateInputDeviceCombobox();
++                            }
++                        });
++                    native_motion_action->setEnabled(input_subsystem->IsNativeMotionAvailable());
++                    native_motion_action->setToolTip(
++                        tr("Reads the device's built-in gyroscope and accelerometer. "
++                           "Both sensors must be available in Windows."));
++#endif
+                     if (param.Has("motion")) {
+                         context_menu.addAction(tr("Set gyro threshold"), [&] {
+                             const int gyro_threshold =
+@@ -1387,6 +1409,21 @@ void ConfigureInputPlayer::UpdateMappingWithDefaults() {
+         return;
+     }
+ 
++    const int device_index = ui->comboDevices->currentIndex();
++    if (device_index < 0 || static_cast<std::size_t>(device_index) >= input_devices.size()) {
++        return;
++    }
++    const auto& selected_device = input_devices[device_index];
++    if (selected_device.Get("motion_only", false)) {
++        const auto mappings = input_subsystem->GetMotionMappingForDevice(selected_device);
++        for (const auto& [index, param] : mappings) {
++            emulated_controller->SetMotionParam(index, param);
++        }
++        UpdateUI();
++        UpdateInputDeviceCombobox();
++        return;
++    }
++
+     for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
+         const auto* const button = button_map[button_id];
+         if (button == nullptr) {
+diff --git a/tools/allyx/Test-SixAxisHandles.py b/tools/allyx/Test-SixAxisHandles.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..641babda1f239adc437e0d022abe88cf4cda2651
+--- /dev/null
++++ b/tools/allyx/Test-SixAxisHandles.py
+@@ -0,0 +1,218 @@
++"""Exercise the guest six-axis service with synthetic controller input and real HID shared memory.
++
++Run in the project's Windows LLVM/MSVC environment:
++    python Test-SixAxisHandles.py OUTPUT_DIRECTORY
++"""
++from pathlib import Path
++import subprocess
++import sys
++
++root = Path(__file__).resolve().parents[2]
++hid = root / "src/hid_core"
++out = Path(sys.argv[1]).resolve()
++out.mkdir(parents=True, exist_ok=True)
++
++# Use the real service declaration, service implementation and input sample type. Only OS-facing
++# collaborators are substituted, so handle IPC, routing and writes all run as they do in Lichii.
++service_cpp = (hid / "resources/six_axis/six_axis.cpp").read_text()
++service_h = (hid / "resources/six_axis/six_axis.h").read_text()
++utils = (hid / "hid_util.h").read_text()
++controller = (hid / "frontend/emulated_controller.h").read_text()
++motion_begin = controller.index("struct ControllerMotion {")
++motion = controller[motion_begin:controller.index("\n};", motion_begin) + 3]
++validate = utils[utils.index("constexpr bool IsNpadIdValid"):utils.index("constexpr Result IsVibrationHandleValid")]
++convert = utils[utils.index("constexpr size_t NpadIdTypeToIndex"):utils.index("constexpr Core::HID::NpadStyleSet")]
++
++fixture = r'''
++#include <algorithm>
++#include <cassert>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <memory>
++#include <mutex>
++#include <string_view>
++#include "hid_core/resources/shared_memory_format.h"
++#include "hid_core/resources/six_axis/sensor_info.h"
++#define ASSERT assert
++#define LOG_ERROR(...) ((void)0)
++#define LOG_INFO(category, ...) Record(__VA_ARGS__)
++
++struct Result {
++    int raw{};
++    constexpr bool IsError() const { return raw != 0; }
++};
++constexpr Result ResultSuccess{}, ResultInvalidNpadId{1}, NpadDeviceIndexOutOfRange{2},
++                 InvalidSixAxisFusionRange{3};
++
++namespace Settings {
++struct {
++    struct { bool enabled{true}; bool GetValue() const { return enabled; } } motion_enabled;
++} values;
++}
++namespace Core::Timing { struct CoreTiming {}; }
++namespace Core::HID {
++''' + motion + r'''
++class EmulatedController {
++public:
++    NpadStyleIndex style{NpadStyleIndex::None};
++    std::array<ControllerMotion, 2> motion{};
++    NpadStyleIndex GetNpadStyleIndex() const { return style; }
++    bool IsConnected() const { return style != NpadStyleIndex::None; }
++    const auto& GetMotions() const { return motion; }
++    void SetGyroscopeZeroDriftMode(GyroscopeZeroDriftMode) {}
++};
++class HIDCore {
++public:
++    std::array<EmulatedController, 10> pads{};
++    auto* GetEmulatedControllerByIndex(std::size_t i) { return &pads[i]; }
++};
++}
++namespace Service::HID {
++''' + validate + convert + r'''
++constexpr std::size_t AruidIndexMax = 1;
++
++struct Applet {
++    struct {
++        struct { bool is_assigned{true}, enable_six_axis_sensor{true}; } flag;
++        u64 aruid{15};
++        SharedMemoryFormat* shared_memory_format{};
++    } data;
++    auto* GetAruidDataByIndex(std::size_t) { return &data; }
++};
++class ControllerBase {
++public:
++    explicit ControllerBase(Core::HID::HIDCore& core) : hid_core{core} {}
++    virtual ~ControllerBase() = default;
++    virtual void OnInit() = 0;
++    virtual void OnRelease() = 0;
++    virtual void OnUpdate(const Core::Timing::CoreTiming&) = 0;
++    bool IsControllerActivated() const { return true; }
++    std::shared_ptr<Applet> applet_resource = std::make_shared<Applet>();
++    std::recursive_mutex mutex;
++    std::recursive_mutex* shared_mutex = &mutex;
++    Core::HID::HIDCore& hid_core;
++};
++unsigned requests{}, deliveries{}, stopped_samples{}, disabled_applets{};
++float largest_guest_peak{};
++void Record(const char*, const char*, u8, Core::HID::NpadStyleIndex, Core::HID::DeviceIndex) {
++    ++requests;
++}
++void Record(const char*, u64, Core::HID::NpadIdType, Core::HID::NpadStyleIndex, std::size_t,
++            std::string_view gate, s64, u32, float, float guest_peak) {
++    ++deliveries;
++    largest_guest_peak = std::max(largest_guest_peak, guest_peak);
++    if (gate == "handle stopped") {
++        ++stopped_samples;
++        assert(guest_peak == 0);
++    }
++    if (gate == "applet disabled") ++disabled_applets;
++}
++}
++'''
++tests = r'''
++int main(int argc, char**) {
++    using namespace Service::HID;
++    using enum Core::HID::NpadStyleIndex;
++    using Index = Core::HID::DeviceIndex;
++    using Handle = Core::HID::SixAxisSensorHandle;
++    const bool tracing = argc > 1;
++    assert(_putenv_s("EDEN_ALLYX_MOTION_TRACE", tracing ? "1" : "") == 0);
++    Core::HID::HIDCore core;
++    SixAxis service{core, {}};
++    auto memory = std::make_unique<SharedMemoryFormat>();
++    service.applet_resource->data.shared_memory_format = memory.get();
++    auto& device = core.pads[0];
++    auto& rings = memory->npad.npad_entry[0].internal_state;
++    auto tick = [&]() { service.OnUpdate({}); };
++    auto enable = [&](Handle h, bool on) { assert(!service.SetSixAxisEnabled(h, on).IsError()); };
++    auto rest = [&](Handle h) {
++        bool value{};
++        assert(!service.IsSixAxisSensorAtRest(h, value).IsError());
++        return value;
++    };
++    auto gyro = [](auto& ring) { return ring.lifo.ReadCurrentEntry().state.gyro; };
++    const Handle full{Fullkey, 0, Index::None}, left{JoyconDual, 0, Index::Left},
++                 right{JoyconDual, 0, Index::Right}, single{JoyconRight, 0, Index::Right};
++    device.motion[0].gyro = {0.25f, 0, 0};
++    device.motion[0].is_at_rest = false;
++    device.motion[1].gyro = {0, 0.5f, 0};
++    device.motion[1].is_at_rest = true;
++    device.style = Fullkey;
++    tick();
++    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0.25f && !rest(full));
++    enable(right, false);
++    enable(right, false);
++    assert(requests == (tracing ? 1u : 0u));
++    const Handle raw_pokeball{Pokeball, 0, Index::None};
++    enable(raw_pokeball, false);
++    tick();
++    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0.25f && !rest(full) && rest(raw_pokeball));
++    device.style = Pokeball;
++    tick();
++    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0.25f);
++    assert(rings.sixaxis_fullkey_lifo.lifo.ReadCurrentEntry().state.delta_time == 15000000);
++    enable(full, false);
++    tick();
++    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0 && rest(full));
++    enable(full, true);
++    device.style = JoyconDual;
++    tick();
++    assert(gyro(rings.sixaxis_dual_left_lifo)[0] == 0.25f && !rest(left));
++    assert(gyro(rings.sixaxis_dual_right_lifo)[1] == 0 && rest(right));
++    enable(right, true);
++    enable({JoyconDual, 0, Index::None}, false);
++    assert(service.SetSixAxisEnabled({JoyconDual, 0, Index::MaxDeviceIndex}, false).IsError());
++    assert(service.SetSixAxisEnabled({JoyconDual, 0xff, Index::Left}, false).IsError());
++    enable(full, false);
++    enable(single, false);
++    tick();
++    assert(gyro(rings.sixaxis_dual_right_lifo)[1] == 0.5f && rest(right));
++    assert(gyro(rings.sixaxis_dual_left_lifo)[0] == 0.25f && !rest(left));
++    Settings::values.motion_enabled.enabled = false;
++    tick();
++    assert(gyro(rings.sixaxis_dual_left_lifo)[0] == 0 && rest(left));
++    Settings::values.motion_enabled.enabled = true;
++    const auto sequence = rings.sixaxis_dual_left_lifo.lifo.ReadCurrentEntry().state.sampling_number;
++    service.applet_resource->data.flag.enable_six_axis_sensor = false;
++    tick();
++    assert(rings.sixaxis_dual_left_lifo.lifo.ReadCurrentEntry().state.sampling_number == sequence);
++    service.applet_resource->data.flag.enable_six_axis_sensor = true;
++    tick();
++    assert(rings.sixaxis_dual_left_lifo.lifo.ReadCurrentEntry().state.sampling_number == sequence + 1);
++    device.style = Fullkey;
++    tick();
++    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0 && rest(full));
++    enable(full, true);
++    tick();
++    assert(gyro(rings.sixaxis_fullkey_lifo)[0] == 0.25f);
++    const auto deliveries_before = deliveries;
++    for (unsigned i = 0; i < 2000; ++i) tick();
++    assert(deliveries - deliveries_before == (tracing ? 1u : 0u));
++    device.style = JoyconRight;
++    tick();
++    assert(gyro(rings.sixaxis_right_lifo)[1] == 0);
++    enable(single, true);
++    tick();
++    assert(gyro(rings.sixaxis_right_lifo)[1] == 0.5f);
++    device.style = None;
++    core.pads[8].style = Handheld;
++    core.pads[8].motion[0].gyro = {0, 0, 0.75f};
++    tick();
++    assert(gyro(memory->npad.npad_entry[8].internal_state.sixaxis_handheld_lifo)[2] == 0.75f);
++    assert(largest_guest_peak == (tracing ? 0.75f : 0.0f));
++    assert((deliveries > 0) == tracing && (stopped_samples > 0) == tracing);
++    assert(disabled_applets == (tracing ? 1u : 0u));
++    std::puts("PASS: handle isolation, rest, invalid IDs, shared memory, input gating and trace");
++}
++'''
++cpp = out / "six-axis-handles.cpp"
++exe = out / "six-axis-handles.exe"
++cpp.write_text(fixture + service_h[service_h.index("namespace Core::HID"):]
++               + service_cpp[service_cpp.index("namespace Service::HID"):] + tests)
++subprocess.run(["clang-cl", "/nologo", "/std:c++20", "/EHsc", "/O2", "/UNDEBUG",
++                "/D_CRT_SECURE_NO_WARNINGS",
++                "/I" + str(root / "src"), str(cpp), "/Fe:" + str(exe),
++                "/Fo:" + str(out / "six-axis-handles.obj")], check=True)
++subprocess.run([str(exe)], check=True, timeout=20)
++subprocess.run([str(exe), "trace"], check=True, timeout=20)

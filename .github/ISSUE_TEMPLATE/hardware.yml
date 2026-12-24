@@ -1,0 +1,30 @@
+name: Windows sensor hardware report
+description: Record detection, reporting and motion behavior on one handheld.
+title: "[Hardware] "
+body:
+  - type: input
+    id: hardware
+    attributes:
+      label: Device and Windows version
+      description: Include exact model, Windows build, BIOS and sensor driver version. Omit serial numbers.
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Tested revisions
+      description: WinMotion commit, toolchain and emulator commit if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: Diagnostic result
+      description: Paste sensor detection, report intervals, rates and HRESULT if present. Remove private data.
+    validations:
+      required: true
+  - type: textarea
+    id: gameplay
+    attributes:
+      label: Behavior
+      description: Note axes, drift, in-game motion, binding persistence and sleep/wake if tested.

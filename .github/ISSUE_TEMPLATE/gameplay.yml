@@ -1,0 +1,35 @@
+name: Emulator gameplay test
+description: Share what happened when you tried a motion-enabled game.
+title: "[Gameplay] "
+body:
+  - type: input
+    id: machine
+    attributes:
+      label: Handheld model and Windows version
+      placeholder: ROG Ally X (2024), Windows 11
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Emulator and build number
+      description: Include the WinMotion version or commit if known.
+    validations:
+      required: true
+  - type: textarea
+    id: controls
+    attributes:
+      label: Game, motion setting and result
+      description: Describe what you tried, what you expected and what happened. Omit private paths, serial numbers, keys and game files.
+    validations:
+      required: true
+  - type: dropdown
+    id: resume
+    attributes:
+      label: What happened after sleep and wake?
+      options:
+        - Untested
+        - Motion resumed automatically
+        - Motion resumed after toggling the source
+        - Motion resumed after restarting the emulator
+        - Motion did not recover

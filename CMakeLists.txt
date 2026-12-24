@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+cmake_minimum_required(VERSION 3.21)
+project(WinMotion VERSION 0.1.0 LANGUAGES CXX)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+find_package(Threads REQUIRED)
+
+option(WINMOTION_BUILD_TESTS "Build deterministic tests" ${PROJECT_IS_TOP_LEVEL})
+option(WINMOTION_BUILD_TOOLS "Build the sensor diagnostic CLI" ${PROJECT_IS_TOP_LEVEL})
+option(WINMOTION_INSTALL "Export an installable CMake package" ${PROJECT_IS_TOP_LEVEL})
+
+add_library(winmotion STATIC src/reader.cpp)
+add_library(WinMotion::WinMotion ALIAS winmotion)
+set_target_properties(winmotion PROPERTIES EXPORT_NAME WinMotion CXX_EXTENSIONS OFF
+    POSITION_INDEPENDENT_CODE ON)
+target_compile_features(winmotion PUBLIC cxx_std_20)
+target_include_directories(winmotion PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(winmotion PRIVATE Threads::Threads)
+
+if(WIN32)
+    if(NOT MSVC)
+        message(FATAL_ERROR "WinMotion requires MSVC or clang-cl and the Windows SDK on Windows.")
+    endif()
+    target_sources(winmotion PRIVATE src/windows.cpp)
+    target_link_libraries(winmotion PRIVATE windowsapp)
+    target_compile_definitions(winmotion PRIVATE WINMOTION_NATIVE=1 NOMINMAX)
+    target_compile_options(winmotion PRIVATE /W4 /EHsc)
+else()
+    target_compile_definitions(winmotion PRIVATE WINMOTION_NATIVE=0)
+    target_compile_options(winmotion PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(WINMOTION_BUILD_TOOLS)
+    add_executable(winmotion-diagnose tools/diagnose.cpp)
+    target_link_libraries(winmotion-diagnose PRIVATE WinMotion::WinMotion)
+endif()
+
+if(WINMOTION_BUILD_TESTS)
+    enable_testing()
+    add_executable(winmotion-tests tests/tests.cpp)
+    target_include_directories(winmotion-tests PRIVATE src)
+    target_link_libraries(winmotion-tests PRIVATE WinMotion::WinMotion Threads::Threads)
+    add_test(NAME winmotion-tests COMMAND winmotion-tests)
+    add_executable(winmotion-lifecycle-tests tests/lifecycle.cpp src/reader.cpp)
+    target_compile_features(winmotion-lifecycle-tests PRIVATE cxx_std_20)
+    target_compile_definitions(winmotion-lifecycle-tests PRIVATE WINMOTION_NATIVE=1)
+    target_include_directories(winmotion-lifecycle-tests PRIVATE src include)
+    target_link_libraries(winmotion-lifecycle-tests PRIVATE Threads::Threads)
+    add_test(NAME winmotion-lifecycle-tests COMMAND winmotion-lifecycle-tests)
+    set_tests_properties(winmotion-tests winmotion-lifecycle-tests PROPERTIES TIMEOUT 15)
+endif()
+
+if(WINMOTION_INSTALL)
+    set(package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/WinMotion")
+    install(TARGETS winmotion EXPORT WinMotionTargets ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    if(WINMOTION_BUILD_TOOLS)
+        install(TARGETS winmotion-diagnose RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(FILES LICENSE NOTICE.md DESTINATION ${CMAKE_INSTALL_DATADIR}/WinMotion)
+    configure_package_config_file(cmake/WinMotionConfig.cmake.in
+        "${CMAKE_CURRENT_BINARY_DIR}/WinMotionConfig.cmake" INSTALL_DESTINATION "${package_dir}")
+    write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/WinMotionConfigVersion.cmake"
+        COMPATIBILITY SameMinorVersion)
+    install(EXPORT WinMotionTargets DESTINATION "${package_dir}" NAMESPACE WinMotion::)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/WinMotionConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/WinMotionConfigVersion.cmake" DESTINATION "${package_dir}")
+endif()

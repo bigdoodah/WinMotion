@@ -1,0 +1,47 @@
+name: WinMotion CI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            arch: -A x64
+          - os: ubuntu-24.04
+            arch: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: cmake -S . -B build ${{ matrix.arch }} -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release --parallel
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - run: cmake --install build --config Release --prefix stage
+      - run: cmake -S tests/consumer -B build-consumer ${{ matrix.arch }} -DCMAKE_PREFIX_PATH="${{ github.workspace }}/stage"
+      - run: cmake --build build-consumer --config Release --parallel
+      - run: ctest --test-dir build-consumer -C Release --output-on-failure
+      - run: cmake -S tests/consumer -B build-embedded ${{ matrix.arch }} -DWINMOTION_EMBED_SOURCE="${{ github.workspace }}"
+      - run: cmake --build build-embedded --config Release --parallel
+      - run: ctest --test-dir build-embedded -C Release --output-on-failure
+      - if: runner.os == 'Windows'
+        run: ./stage/bin/winmotion-diagnose.exe --help
+      - if: runner.os == 'Linux'
+        run: ./stage/bin/winmotion-diagnose --help
+      - name: Package diagnostic from main
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path diagnostic
+          Copy-Item stage/bin/winmotion-diagnose.exe, LICENSE, NOTICE.md diagnostic/
+          "From PowerShell run .\winmotion-diagnose.exe --seconds 20 --interval-ms 10" | Set-Content diagnostic/START-HERE.txt
+          "Instructions and corresponding source: https://github.com/bigdoodah/WinMotion/tree/$env:GITHUB_SHA" | Add-Content diagnostic/START-HERE.txt
+          Get-FileHash diagnostic/winmotion-diagnose.exe | Format-List
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'Windows' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: WinMotion-diagnostic-Windows-x64
+          path: diagnostic/
+          if-no-files-found: error

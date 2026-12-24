@@ -1,0 +1,316 @@
+diff --git a/Source/Core/InputCommon/CMakeLists.txt b/Source/Core/InputCommon/CMakeLists.txt
+index 0e5612f..b1b22af 100644
+--- a/Source/Core/InputCommon/CMakeLists.txt
++++ b/Source/Core/InputCommon/CMakeLists.txt
+@@ -100,6 +100,8 @@ if(WIN32)
+     ControllerInterface/DInput/XInputFilter.cpp
+     ControllerInterface/DInput/XInputFilter.h
+     ControllerInterface/Win32/Win32.cpp
++    ControllerInterface/Win32/AllyX.cpp
++    ControllerInterface/Win32/AllyXMotion.cpp
+     ControllerInterface/Win32/Win32.h
+     ControllerInterface/WGInput/WGInput.cpp
+     ControllerInterface/WGInput/WGInput.h
+diff --git a/Source/Core/InputCommon/ControllerInterface/Win32/AllyX.cpp b/Source/Core/InputCommon/ControllerInterface/Win32/AllyX.cpp
+new file mode 100644
+index 0000000..ff8fc22
+--- /dev/null
++++ b/Source/Core/InputCommon/ControllerInterface/Win32/AllyX.cpp
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: MIT
++#include "InputCommon/ControllerInterface/Win32/AllyX.h"
++#include "InputCommon/ControllerInterface/Win32/AllyXMotion.h"
++#include "InputCommon/ControllerInterface/ControllerInterface.h"
++
++namespace ciface::AllyX {
++class Device final : public Core::Device {
++    class MotionInput final : public Input {
++    public:
++        MotionInput(const char* name, const float& value, double scale)
++            : m_name(name), m_value(value), m_scale(scale) {}
++        std::string GetName() const override { return m_name; }
++        ControlState GetState() const override { return m_value * m_scale; }
++        bool IsDetectable() const override { return false; }
++    private:
++        const char* m_name;
++        const float& m_value;
++        double m_scale;
++    };
++public:
++    Device() {
++        constexpr double gravity = 9.80665;
++        constexpr double radians = 0.017453292519943295;
++        AddInput(new MotionInput("Accel Up", m_sample.acceleration[1], -gravity));
++        AddInput(new MotionInput("Accel Down", m_sample.acceleration[1], gravity));
++        AddInput(new MotionInput("Accel Left", m_sample.acceleration[0], gravity));
++        AddInput(new MotionInput("Accel Right", m_sample.acceleration[0], -gravity));
++        AddInput(new MotionInput("Accel Forward", m_sample.acceleration[2], gravity));
++        AddInput(new MotionInput("Accel Backward", m_sample.acceleration[2], -gravity));
++        AddInput(new MotionInput("Gyro Pitch Up", m_sample.rotation[0], radians));
++        AddInput(new MotionInput("Gyro Pitch Down", m_sample.rotation[0], -radians));
++        AddInput(new MotionInput("Gyro Yaw Left", m_sample.rotation[1], -radians));
++        AddInput(new MotionInput("Gyro Yaw Right", m_sample.rotation[1], radians));
++        AddInput(new MotionInput("Gyro Roll Left", m_sample.rotation[2], -radians));
++        AddInput(new MotionInput("Gyro Roll Right", m_sample.rotation[2], radians));
++    }
++    std::string GetName() const override { return "Ally X native motion"; }
++    std::string GetSource() const override { return "AllyX"; }
++    int GetSortPriority() const override { return -10; }
++    Core::DeviceRemoval UpdateInput() override {
++        m_sample = m_reader.Read();
++        return Core::DeviceRemoval::Keep;
++    }
++private:
++    AllyXMotion::Reader m_reader;
++    AllyXMotion::Sample m_sample;
++};
++void PopulateDevices() {
++    if (!AllyXMotion::Reader::IsAllyX()) return;
++    g_controller_interface.RemoveDevice([](const Core::Device* device) { return device->GetSource() == "AllyX"; });
++    g_controller_interface.AddDevice(std::make_shared<Device>());
++}
++}
+diff --git a/Source/Core/InputCommon/ControllerInterface/Win32/AllyX.h b/Source/Core/InputCommon/ControllerInterface/Win32/AllyX.h
+new file mode 100644
+index 0000000..7bfbab0
+--- /dev/null
++++ b/Source/Core/InputCommon/ControllerInterface/Win32/AllyX.h
+@@ -0,0 +1,5 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++namespace ciface::AllyX {
++void PopulateDevices();
++}
+diff --git a/Source/Core/InputCommon/ControllerInterface/Win32/AllyXMotion.cpp b/Source/Core/InputCommon/ControllerInterface/Win32/AllyXMotion.cpp
+new file mode 100644
+index 0000000..a2c6000
+--- /dev/null
++++ b/Source/Core/InputCommon/ControllerInterface/Win32/AllyXMotion.cpp
+@@ -0,0 +1,170 @@
++// SPDX-License-Identifier: MIT
++#include "AllyXMotion.h"
++#ifdef _MSC_VER
++// C++/WinRT delegates are COM objects destroyed through Release(), not delete.
++#pragma warning(push)
++#pragma warning(disable: 4265)
++#endif
++#include <winrt/Windows.Foundation.h>
++#include <winrt/Windows.Devices.Sensors.h>
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#include <windows.h>
++
++#pragma comment(lib, "windowsapp.lib")
++#pragma comment(lib, "advapi32.lib")
++
++namespace AllyXMotion {
++using Clock = std::chrono::steady_clock;
++using namespace winrt::Windows::Devices::Sensors;
++struct Reader::Impl {
++    struct State {
++        mutable std::mutex mutex;
++        Sample sample;
++        Clock::time_point accel_time{}, gyro_time{};
++        std::int64_t accel_timestamp{}, gyro_timestamp{};
++        std::string status = "Starting sensors";
++        void Accel(AccelerometerReading const& r) {
++            if (!r) return;
++            const auto timestamp = r.Timestamp().time_since_epoch().count();
++            if (std::abs((winrt::clock::now() - r.Timestamp()).count()) > 5000000) return;
++            const std::array<float, 3> value = {
++                float(r.AccelerationX()), float(r.AccelerationZ()), -float(r.AccelerationY())};
++            if (!std::all_of(value.begin(), value.end(), [](float f) { return std::isfinite(f); })) return;
++            std::lock_guard lock(mutex);
++            if (timestamp <= accel_timestamp) return;
++            accel_timestamp = timestamp;
++            sample.acceleration = value;
++            accel_time = Clock::now();
++        }
++        void Gyro(GyrometerReading const& r) {
++            if (!r) return;
++            const auto timestamp = r.Timestamp().time_since_epoch().count();
++            if (std::abs((winrt::clock::now() - r.Timestamp()).count()) > 5000000) return;
++            const std::array<float, 3> value = {
++                float(r.AngularVelocityX()), -float(r.AngularVelocityY()), float(r.AngularVelocityZ())};
++            if (!std::all_of(value.begin(), value.end(), [](float f) { return std::isfinite(f); })) return;
++            std::lock_guard lock(mutex);
++            if (timestamp <= gyro_timestamp) return;
++            gyro_timestamp = timestamp;
++            sample.rotation = value;
++            gyro_time = Clock::now();
++            sample.timestamp_us = timestamp / 10;
++            ++sample.sequence;
++        }
++    };
++    std::shared_ptr<State> state = std::make_shared<State>();
++    std::mutex wait_mutex;
++    std::condition_variable_any wake;
++    std::jthread worker;
++
++    Impl() : worker([this](std::stop_token stop) { Run(stop); }) {}
++    ~Impl() { worker.request_stop(); wake.notify_all(); worker.join(); }
++
++    void Wait(std::stop_token stop, std::chrono::milliseconds duration) {
++        std::unique_lock lock(wait_mutex);
++        wake.wait_for(lock, stop, duration, [] { return false; });
++    }
++    void SetStatus(std::string status) {
++        std::lock_guard lock(state->mutex);
++        state->status = std::move(status);
++        state->sample.valid = false;
++        state->accel_timestamp = state->gyro_timestamp = 0;
++        state->accel_time = state->gyro_time = {};
++    }
++    void Run(std::stop_token stop) noexcept {
++        if (!Reader::IsAllyX()) { SetStatus("This sensor mapping requires a ROG Ally X RC72LA"); return; }
++        try {
++            winrt::init_apartment(winrt::apartment_type::multi_threaded);
++            while (!stop.stop_requested()) {
++                try {
++                    auto accel = Accelerometer::GetDefault();
++                    auto gyro = Gyrometer::GetDefault();
++                    if (!accel || !gyro) {
++                        SetStatus("Windows did not expose both motion sensors");
++                        Wait(stop, std::chrono::seconds(2));
++                        continue;
++                    }
++                    // Reject an unrelated external sensor selected as the Windows default.
++                    if (winrt::to_string(accel.DeviceId()).find("BOSC0200") == std::string::npos ||
++                        winrt::to_string(gyro.DeviceId()).find("BOSC0200") == std::string::npos) {
++                        SetStatus("The default sensors are not the Ally X Bosch sensors");
++                        Wait(stop, std::chrono::seconds(2));
++                        continue;
++                    }
++                    accel.ReportInterval((std::max)(10u, accel.MinimumReportInterval()));
++                    gyro.ReportInterval((std::max)(10u, gyro.MinimumReportInterval()));
++                    // Use event delivery with the driver defaults. Synchronous polling can
++                    // block for five seconds on this device while waiting for new readings.
++                    // Callbacks own their state, never the Reader: safe during shutdown/removal.
++                    auto ar = accel.ReadingChanged(winrt::auto_revoke, [s = state](auto const&, auto const& args) {
++                        s->Accel(args.Reading());
++                    });
++                    auto gr = gyro.ReadingChanged(winrt::auto_revoke, [s = state](auto const&, auto const& args) {
++                        s->Gyro(args.Reading());
++                    });
++                    {
++                        std::lock_guard lock(state->mutex);
++                        state->status = "Ally X native motion connected";
++                    }
++                    const auto started = Clock::now();
++                    while (!stop.stop_requested()) {
++                        Wait(stop, std::chrono::milliseconds(10));
++                        std::lock_guard lock(state->mutex);
++                        const auto now = Clock::now();
++                        state->sample.valid = state->accel_timestamp != 0 && state->gyro_timestamp != 0;
++                        // The driver may stop reporting at rest. Keep the measured gravity,
++                        // zero old rotation in Read(), and let new events resume the stream.
++                        if (!state->sample.valid && now - started > std::chrono::seconds(30)) break;
++                    }
++                    ar.revoke(); gr.revoke();
++                    accel.ReportInterval(0); gyro.ReportInterval(0);
++                    SetStatus("Sensors stopped; reconnecting");
++                } catch (winrt::hresult_error const& e) {
++                    SetStatus("Windows sensor error: " + winrt::to_string(e.message()));
++                }
++                if (!stop.stop_requested()) Wait(stop, std::chrono::seconds(1));
++            }
++            winrt::uninit_apartment();
++        } catch (...) { SetStatus("Unable to initialize Windows motion sensors"); }
++    }
++};
++bool Reader::IsAllyX() {
++    wchar_t model[256]{};
++    DWORD size = sizeof(model);
++    return RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS",
++        L"SystemProductName", RRF_RT_REG_SZ, nullptr, model, &size) == ERROR_SUCCESS &&
++        std::wstring_view(model).find(L"ROG Ally X RC72LA") != std::wstring_view::npos;
++}
++Reader::Reader() {
++    // Enumeration dialogs and multiple emulated controllers share one subscription.
++    static std::mutex mutex;
++    static std::weak_ptr<Impl> shared;
++    std::lock_guard lock(mutex);
++    impl = shared.lock();
++    if (!impl) { impl = std::make_shared<Impl>(); shared = impl; }
++}
++Reader::~Reader() = default;
++Sample Reader::Read() const {
++    std::lock_guard lock(impl->state->mutex);
++    auto sample = impl->state->sample;
++    const auto now = Clock::now();
++    sample.fresh = sample.valid && now - impl->state->gyro_time < std::chrono::milliseconds(100);
++    if (!sample.fresh) sample.rotation = {};
++    if (!sample.valid) { sample.acceleration = {}; sample.rotation = {}; }
++    return sample;
++}
++std::string Reader::Status() const {
++    std::lock_guard lock(impl->state->mutex);
++    return impl->state->status;
++}
++}
++#ifdef _MSC_VER
++#pragma warning(pop)
++#endif
++
++
+diff --git a/Source/Core/InputCommon/ControllerInterface/Win32/AllyXMotion.h b/Source/Core/InputCommon/ControllerInterface/Win32/AllyXMotion.h
+new file mode 100644
+index 0000000..8e19b0c
+--- /dev/null
++++ b/Source/Core/InputCommon/ControllerInterface/Win32/AllyXMotion.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <string>
++
++namespace AllyXMotion {
++// Coordinates match DSU's documented convention, but no DSU/network code is used.
++struct Sample {
++    std::array<float, 3> acceleration{}; // g
++    std::array<float, 3> rotation{};     // pitch, yaw, roll in degrees/second
++    std::int64_t timestamp_us{};
++    std::uint64_t sequence{};
++    bool valid{};
++    bool fresh{}; // False during an idle/reporting gap; rotation is then zero.
++};
++class Reader {
++public:
++    Reader();
++    ~Reader();
++    Reader(const Reader&) = delete;
++    Reader& operator=(const Reader&) = delete;
++    Sample Read() const;
++    std::string Status() const;
++    static bool IsAllyX();
++private:
++    struct Impl;
++    std::shared_ptr<Impl> impl;
++};
++}
+diff --git a/Source/Core/InputCommon/ControllerInterface/Win32/Win32.cpp b/Source/Core/InputCommon/ControllerInterface/Win32/Win32.cpp
+index 7958491..273552f 100644
+--- a/Source/Core/InputCommon/ControllerInterface/Win32/Win32.cpp
++++ b/Source/Core/InputCommon/ControllerInterface/Win32/Win32.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "InputCommon/ControllerInterface/Win32/Win32.h"
++#include "InputCommon/ControllerInterface/Win32/AllyX.h"
+ 
+ #include <Windows.h>
+ #include <cfgmgr32.h>
+@@ -97,6 +98,7 @@ void InputBackend::PopulateDevices()
+     ciface::DInput::PopulateDevices(GetHWND());
+     ciface::XInput::PopulateDevices();
+     ciface::WGInput::PopulateDevices();
++    ciface::AllyX::PopulateDevices();
+   });
+ }
+ 
