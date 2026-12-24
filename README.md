@@ -4,6 +4,12 @@
 
 **Tilt your handheld to aim. Keep your usual buttons and sticks.** WinMotion lets an emulator read the built-in gyroscope and accelerometer through Windows. Motion stays inside the emulator process. You can leave Cemuhook, DSU servers and virtual controllers out of the setup.
 
+### [Download Lichii with WinMotion for Windows x64 (ZIP, 108 MiB)](https://github.com/bigdoodah/WinMotion/releases/download/lichii-pr3855-099a4a2/WinMotion-AllyX-099a4a2.zip)
+
+**No GitHub account required.** This portable community prerelease includes Lichii and WinMotion. Extract the entire ZIP into a new writable folder, keep the included `user` folder beside `lichii.exe`, and use a separate test profile. Leave your existing installation untouched.
+
+[Setup, checksums and matching source](https://github.com/bigdoodah/WinMotion/releases/tag/lichii-pr3855-099a4a2) · [Report your results](https://github.com/bigdoodah/WinMotion/issues/new?template=gameplay.yml)
+
 [**Set up motion**](docs/PLAY.md) · [**Test your handheld**](docs/HARDWARE.md) · [**Build or integrate**](docs/DEVELOPERS.md) · [**Read the story (PDF)**](docs/WinMotion.pdf)
 
 ## [Lichii PR #3855](https://github.com/zortos293/Lichii/pull/3855) · Native Windows motion
@@ -22,13 +28,13 @@ The PR author tested the portable build on the device and reported **5 of 5 chec
 
 [Automated checks](https://github.com/bigdoodah/Lichii/actions/runs/51673056854/job/159729924286) on the same revision also passed, including all **44 Lichii tests** and **2 WinMotion tests**.
 
-[Review PR #3855](https://github.com/zortos293/Lichii/pull/3855) · [Try the portable test build](https://github.com/bigdoodah/Lichii/actions/runs/51673056854/artifacts/17806875790) (temporary download, GitHub sign-in required)
+[Review PR #3855](https://github.com/zortos293/Lichii/pull/3855) · [Portable release and test instructions](https://github.com/bigdoodah/WinMotion/releases/tag/lichii-pr3855-099a4a2)
 
 ## Can I use it today?
 
 **Have a compatible build?** Find the motion setting for your emulator below. If the option is missing, check which build you installed. These features were tested in community builds on a **2024 ASUS ROG Ally X (RC72LA)**. Official releases may differ.
 
-**Starting from scratch?** [Download the current source](https://github.com/bigdoodah/WinMotion/archive/refs/heads/main.zip) or clone this repository. The public package is a C++20 developer preview with a sensor diagnostic and integration patches. It contains no emulator installer. Copying the ZIP into an emulator folder won’t enable motion.
+**Building from source?** [Download the current source](https://github.com/bigdoodah/WinMotion/archive/refs/heads/main.zip) or clone this repository. The repository source ZIP is a C++20 developer preview with a sensor diagnostic and integration patches. It contains no emulator installer. Copying the source ZIP into an emulator folder won’t enable motion.
 
 ## Four emulators on the Ally X
 
