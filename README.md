@@ -6,6 +6,24 @@
 
 [**Set up motion**](docs/PLAY.md) · [**Test your handheld**](docs/HARDWARE.md) · [**Build or integrate**](docs/DEVELOPERS.md) · [**Read the story (PDF)**](docs/WinMotion.pdf)
 
+## [Lichii PR #3855](https://github.com/zortos293/Lichii/pull/3855) · Native Windows motion
+
+The proposed Lichii integration lets you select the handheld’s sensors for motion while keeping your usual gamepad controls. **The pull request is open.** The test results below apply to the Windows x64 build of commit [`099a4a2`](https://github.com/zortos293/Lichii/pull/3855/commits/099a4a24c265e9f2e4a6269ffc778410c966e423).
+
+**December 24, 2026 · ASUS ROG Ally X (2024, RC72LA)**
+
+The PR author tested the portable build on the device and reported **5 of 5 checks passed**.
+
+- The controller preview responded to tilting and rotating the handheld.
+- The motion input stayed steady when the handheld was still.
+- Motion worked again after switching it off and back on in settings.
+- Motion resumed after sleep without restarting Lichii or rebinding controls.
+- Motion controls worked in-game.
+
+[Automated checks](https://github.com/bigdoodah/Lichii/actions/runs/51673056854/job/159729924286) on the same revision also passed, including all **44 Lichii tests** and **2 WinMotion tests**.
+
+[Review PR #3855](https://github.com/zortos293/Lichii/pull/3855) · [Try the portable test build](https://github.com/bigdoodah/Lichii/actions/runs/51673056854/artifacts/17806875790) (temporary download, GitHub sign-in required)
+
 ## Can I use it today?
 
 **Have a compatible build?** Find the motion setting for your emulator below. If the option is missing, check which build you installed. These features were tested in community builds on a **2024 ASUS ROG Ally X (RC72LA)**. Official releases may differ.
@@ -16,7 +34,7 @@
 
 | Emulator | Where to look | What we tested |
 | --- | --- | --- |
-| [Lichii](examples/lichii/) · Switch | Right-click a motion binding → **Use built-in Windows motion** | Gyro aiming and sleep/wake on build 386. Later [596/650 patch](examples/lichii/lichii-build596-winmotion.patch) included. |
+| [Lichii](examples/lichii/) · Switch | Right-click a motion binding → **Use built-in Windows motion** | All five hardware checks passed on [PR #3855](https://github.com/zortos293/Lichii/pull/3855), including in-game motion and sleep/wake. See also the [596/650 patch](examples/lichii/lichii-build596-winmotion.patch). |
 | [Eden](examples/eden/) · Switch | Right-click a motion binding → **Use Ally X native motion** | Motion in the custom 0.2.1 build. The separate mainline example still needs gameplay testing. |
 | [Azahar](examples/azahar/) · 3DS | **Motion / Touch** → **Built-in Windows motion (WinMotion)** | Aiming in *Ocarina of Time 3D* and sleep/wake on 2127.0.1. |
 | [Dolphin](examples/dolphin/) · Wii | Emulated Wii Remote → [Ally X profile](examples/dolphin/Ally%20X%20-%20Wii%20and%20Nunchuk.ini) | Wii Remote motion in a custom Dolphin build. The included patch targets 2606a. |
@@ -33,7 +51,7 @@ Does your device report **both** sensors? Can you make a small aiming correction
 
 Start with the [public API](include/winmotion/winmotion.hpp), [Windows reader](src/windows.cpp) and [integration guide](docs/DEVELOPERS.md). The host chooses the controller, coordinate mapping and units. Existing gamepad input can stay in place.
 
-[Review the Lichii-Ally proposal #5](https://github.com/Syyrhc/Lichii-Ally/pull/5) · [Contributing](CONTRIBUTING.md) · [Build checks](https://github.com/bigdoodah/WinMotion/actions/workflows/ci.yml)
+[Review Lichii PR #3855](https://github.com/zortos293/Lichii/pull/3855) · [Earlier Lichii-Ally work (#5)](https://github.com/Syyrhc/Lichii-Ally/pull/5) · [Contributing](CONTRIBUTING.md) · [Build checks](https://github.com/bigdoodah/WinMotion/actions/workflows/ci.yml)
 
 ## How we got here
 
