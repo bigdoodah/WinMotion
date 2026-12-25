@@ -4,6 +4,12 @@
 
 **Tilt your handheld to aim. Keep your usual buttons and sticks.** WinMotion lets an emulator read the built-in gyroscope and accelerometer through Windows. Motion stays inside the emulator process. You can leave Cemuhook, DSU servers and virtual controllers out of the setup.
 
+### Gyro aiming in Lichii · 31 seconds
+
+Watch the crosshair follow the tilt of the ROG Ally X. The demo also shows where to select **Use built-in Windows motion** in controller settings.
+
+https://github.com/user-attachments/assets/c0155ce4-e51e-4b3a-9574-b7f8b39a76ed
+
 ### [Download Lichii with WinMotion for Windows x64 (ZIP, 108 MiB)](https://github.com/bigdoodah/WinMotion/releases/download/lichii-pr3855-099a4a2/WinMotion-AllyX-099a4a2.zip)
 
 **No GitHub account required.** This portable community prerelease includes Lichii and WinMotion. Extract the entire ZIP into a new writable folder, keep the included `user` folder beside `lichii.exe`, and use a separate test profile. Leave your existing installation untouched.
